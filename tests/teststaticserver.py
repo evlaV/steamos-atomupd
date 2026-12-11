@@ -18,6 +18,7 @@
 
 import configparser
 import contextlib
+import io
 import logging
 import os
 import shutil
@@ -928,6 +929,87 @@ class StaticServerTestCase(unittest.TestCase):
                 self.assertEqual(p.returncode, 0)
 
         images.cleanup()
+
+    @patch('holoatomupd.utils.DEFAULT_RAUC_CONF', Path.cwd() / 'tests/rauc/system.conf')
+    def test_dry_run(self):
+        from holoatomupd import staticserver
+
+        with (
+            tempfile.TemporaryDirectory() as images_dir,
+            tempfile.NamedTemporaryFile(mode='w', buffering=1) as tmp_config,
+            tempfile.TemporaryDirectory() as ref_dir,
+            tempfile.TemporaryDirectory() as out_parent,
+        ):
+            build_image_hierarchy(Path(images_dir))
+            config = configparser.RawConfigParser()
+            config.optionxform = str
+            config['Images'] = {
+                'PoolDir': os.path.join(images_dir, 'branch-and-legacy-variant1'),
+                'Product': 'steamos', 'Release': 'holo', 'Variants': 'steamdeck',
+                'Branches': 'stable beta', 'Archs': 'amd64',
+            }
+            config['Images.BranchesToConsider'] = {'beta': 'stable'}
+            config['Images.ProvideRemoteInfoConfig.amd64'] = {'Variants': 'steamdeck', 'Branches': 'stable beta'}
+            config.write(tmp_config)
+
+            out_parent_path = Path(out_parent).resolve()
+            ref_path = Path(ref_dir).resolve()
+            shutil.copytree(EXPECTATION_PARENT / 'branch_and_legacy_variant1_expected', ref_path, dirs_exist_ok=True)
+            (ref_path / 'updated.txt').write_text('2026-12-01\n', encoding='utf-8')
+
+            def dry_run(out_dir: Path) -> str:
+                f = io.StringIO()
+                with contextlib.redirect_stdout(f), cm_chdir(ref_path):
+                    self.assertEqual(staticserver.main(['--config', tmp_config.name, '--dry-run', str(out_dir)]), 0)
+                self.assertEqual(run_diff(str(out_dir), 'branch_and_legacy_variant1_expected').returncode, 0)
+                return f.getvalue()
+
+            out_dir = out_parent_path / 'run1'
+            out = dry_run(out_dir)
+            self.assertIn('No differences found', out)
+            self.assertIn(f'Dry-run metadata generated in: {out_dir}', out)
+
+            # An existing empty directory is allowed
+            empty_dir = out_parent_path / 'empty'
+            empty_dir.mkdir()
+            out = dry_run(empty_dir)
+            self.assertIn('No differences found', out)
+
+            # Directory not empty and path that is not a directory should fail
+            non_dir = out_parent_path / 'file'
+            non_dir.write_text('hello', encoding='utf-8')
+            for invalid_path in (out_dir, non_dir):
+                with self.assertRaises(SystemExit) as se, cm_chdir(ref_path):
+                    staticserver.main(['--config', tmp_config.name, '--dry-run', str(invalid_path)])
+                self.assertEqual(se.exception.code, 1)
+
+            # Directory inside cwd should fail
+            inside_cwd = ref_path / 'dry-run'
+            with self.assertRaises(SystemExit) as se, cm_chdir(ref_path):
+                staticserver.main(['--config', tmp_config.name, '--dry-run', str(inside_cwd)])
+            self.assertEqual(se.exception.code, 1)
+            self.assertFalse(inside_cwd.exists())
+
+            # Diff should report the different files
+            corrupted = ref_path / 'holo/steamos/amd64/steamdeck/stable.json'
+            corrupted.write_text('{"bad": true}\n', encoding='utf-8')
+            (ref_path / 'steamos/amd64/3.6.1/steamdeck/20260101.999.json').write_text('{}\n', encoding='utf-8')
+            out = dry_run(out_parent_path / 'run2')
+            self.assertIn('-{"bad": true}', out)
+            self.assertIn('20260101.999.json', out)
+            self.assertEqual(corrupted.read_text(encoding='utf-8'), '{"bad": true}\n')
+
+            # Even when it fails, the output directory should be printed
+            out_dir = out_parent_path / 'run3'
+            with (
+                patch.object(staticserver.UpdateParser, 'parse_all', return_value=1),
+                self.assertLogs(staticserver.log, logging.ERROR) as logs,
+                self.assertRaises(SystemExit) as se,
+                cm_chdir(ref_path),
+            ):
+                staticserver.main(['--config', tmp_config.name, '--dry-run', str(out_dir)])
+            self.assertEqual(se.exception.code, 1)
+            self.assertIn(f'Dry-run failed, the metadata generated so far is in: {out_dir}', logs.output[0])
 
 
 if __name__ == '__main__':
