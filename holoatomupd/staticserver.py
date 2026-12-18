@@ -27,6 +27,7 @@ import fcntl
 import json
 import logging
 import os
+import subprocess
 import sys
 from difflib import ndiff
 from pathlib import Path
@@ -80,6 +81,8 @@ def lockpathfile(filepath):
 class UpdateParser:
     """Image pool with static update JSON files"""
 
+    dry_run_dir: Path | None
+
     def __init__(self, args=None):
         super().__init__()
 
@@ -88,6 +91,8 @@ class UpdateParser:
         parser = argparse.ArgumentParser(description="Holo Update Server")
         parser.add_argument('-c', '--config', metavar='FILE', required=True,
                             help="configuration file")
+        parser.add_argument('--dry-run', metavar='DIR', type=Path,
+                            help="generate fresh metadata into DIR, then print the diff against cwd")
 
         log_group = parser.add_mutually_exclusive_group()
         log_group.add_argument('-d', '--debug', action='store_const', dest='loglevel',
@@ -99,6 +104,19 @@ class UpdateParser:
 
         args = parser.parse_args(args)
         logging.getLogger().setLevel(args.loglevel)
+
+        self.dry_run_dir = None
+        if args.dry_run is not None:
+            dry_run_dir = Path(args.dry_run).resolve()
+            cwd = Path.cwd().resolve()
+            if dry_run_dir.is_relative_to(cwd):
+                raise RuntimeError(f"--dry-run directory '{dry_run_dir}' can't be inside cwd")
+            if dry_run_dir.exists():
+                if not dry_run_dir.is_dir():
+                    raise RuntimeError(f"--dry-run path '{dry_run_dir}' is not a directory")
+                if any(dry_run_dir.iterdir()):
+                    raise RuntimeError(f"--dry-run directory '{dry_run_dir}' must be empty")
+            self.dry_run_dir = dry_run_dir
 
         # Config file
 
@@ -365,6 +383,25 @@ class UpdateParser:
         return 0
 
 
+def diff_meta_dirs(reference_dir: Path, output_dir: Path) -> int:
+    """Print a diff between the reference metadata directory and the dry-run output"""
+    proc = subprocess.run(
+        ['diff', '-ru', '--exclude', '.lockfile.lock', '--exclude', '*updated.txt',
+         str(reference_dir), str(output_dir)],
+        check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+    if proc.returncode not in (0, 1):
+        log.error("==== diff failed (%d):\n%s", proc.returncode, proc.stdout)
+        return 1
+
+    print(f"\n==== Dry-run metadata generated in: {output_dir}", flush=True)
+    if proc.stdout:
+        print(f"==== Diff between '{reference_dir}' and '{output_dir}':", flush=True)
+        print(proc.stdout, end='', flush=True)
+    else:
+        print(f"==== No differences found between '{reference_dir}' and '{output_dir}'", flush=True)
+    return 0
+
+
 def print_warns_summary() -> None:
     """Print again all the collected warnings"""
 
@@ -383,8 +420,13 @@ def main(args=None):
         print_warns_summary()
         sys.exit(1)
 
-    # Lock so we don't ever end up with multiple staticserver.py parsing
-    # a single image pool.
+    old_cwd = Path.cwd()
+    if server.dry_run_dir is not None:
+        server.dry_run_dir.mkdir(parents=True, exist_ok=True)
+        os.chdir(server.dry_run_dir)
+
+    # Lock the target metadata directory so multiple staticserver instances don't write
+    # to it concurrently.
     lock_path = os.path.join(os.getcwd(), ".lockfile.lock")
     with lockpathfile(lock_path) as lockstatus:
         if not lockstatus:
@@ -394,6 +436,12 @@ def main(args=None):
 
         log.info("==== Created lock file at: %s", lock_path)
         exit_code = server.parse_all()
+
+        if server.dry_run_dir is not None:
+            if exit_code == 0:
+                exit_code = diff_meta_dirs(old_cwd, server.dry_run_dir)
+            if exit_code != 0:
+                log.error("==== Dry-run failed, the metadata generated so far is in: %s", server.dry_run_dir)
 
         print_warns_summary()
 
